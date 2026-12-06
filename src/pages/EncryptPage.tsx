@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Upload,
@@ -18,31 +18,22 @@ import {
   Check,
   AlertTriangle,
   Shuffle,
-  Key,
-  Cpu,
 } from 'lucide-react';
 import {
   encryptImage,
-  encryptImageRSA,
+  scrambleImageToPNG,
   encryptPixelShuffleEVC,
-  generateRSAKeyPair,
-  exportRSAPublicKeyPEM,
-  importRSAPublicKeyPEM,
-  exportProtectedRSAPrivateKeyPEM,
   getPasswordStrength,
   generateSecurePassword,
   formatBytes,
   type AESKeySize,
-  type RSAKeySize,
   type EncryptionMethod,
-  type EncryptionType,
   type EncryptionResult,
+  type PixelShufflePNGResult,
 } from '../utils/crypto.ts';
 
 import {
   fileToImageData,
-  shuffleImageData,
-  imageDataToBlob,
 } from '../utils/pixelShuffle.ts';
 
 interface ImageDetails {
@@ -56,13 +47,11 @@ interface ImageDetails {
 export const EncryptPage: React.FC = () => {
   const navigate = useNavigate();
 
-  // Method & Type Selection
+  // Method Selection
   const [selectedMethod, setSelectedMethod] = useState<EncryptionMethod>('standard');
-  const [encryptionType, setEncryptionType] = useState<EncryptionType>('symmetric');
 
-  // Key sizes
+  // AES Key size (Symmetric Encryption)
   const [aesKeySize, setAesKeySize] = useState<AESKeySize>(256);
-  const [rsaKeySize, setRsaKeySize] = useState<RSAKeySize>(2048);
 
   // Image State
   const [imageDetails, setImageDetails] = useState<ImageDetails | null>(null);
@@ -80,27 +69,9 @@ export const EncryptPage: React.FC = () => {
   const [showGeneratedPassword, setShowGeneratedPassword] = useState(true);
   const [showUncopiedWarningModal, setShowUncopiedWarningModal] = useState(false);
 
-  // RSA Asymmetric State
-  const [recipientPublicKeyPEM, setRecipientPublicKeyPEM] = useState('');
-  const [importedPublicKey, setImportedPublicKey] = useState<CryptoKey | null>(null);
-  const [publicKeyError, setPublicKeyError] = useState<string | null>(null);
-
-  // RSA Key Generation Tool State
-  const [isGeneratingKeyPair, setIsGeneratingKeyPair] = useState(false);
-  const [generatedKeyPairPEMs, setGeneratedKeyPairPEMs] = useState<{
-    publicPEM: string;
-    privateKey: CryptoKey;
-  } | null>(null);
-  const [privateKeyPassphrase, setPrivateKeyPassphrase] = useState('');
-  const [showPrivPassphrase, setShowPrivPassphrase] = useState(false);
-  const [copiedPublicSuccess, setCopiedPublicSuccess] = useState(false);
-  const [keyGenSuccessNotice, setKeyGenSuccessNotice] = useState<string | null>(null);
-
   // Pixel Shuffle State
   const [isShuffling, setIsShuffling] = useState(false);
-  const [scrambledImageUrl, setScrambledImageUrl] = useState<string | null>(null);
-  const [scrambledBlob, setScrambledBlob] = useState<Blob | null>(null);
-  const [protectShuffleWithAES, setProtectShuffleWithAES] = useState(true);
+  const [shuffleResult, setShuffleResult] = useState<PixelShufflePNGResult | null>(null);
 
   // Status & Progress
   const [isEncrypting, setIsEncrypting] = useState(false);
@@ -109,7 +80,6 @@ export const EncryptPage: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const publicKeyFileInputRef = useRef<HTMLInputElement>(null);
 
   const MAX_FILE_SIZE = 20 * 1024 * 1024; // 20 MB
 
@@ -118,32 +88,15 @@ export const EncryptPage: React.FC = () => {
 
   // Validation
   const isSymmetricValid = password.length >= 8 && password === confirmPassword;
-  const isRSAValid = encryptionType === 'asymmetric' ? importedPublicKey !== null : true;
-  const isFormValid =
-    imageDetails !== null &&
-    (selectedMethod === 'pixel-shuffle'
-      ? password.length >= 8 && scrambledBlob !== null
-      : encryptionType === 'symmetric'
-      ? isSymmetricValid
-      : isRSAValid);
-
-  // Validate Public Key PEM when typed/pasted
-  useEffect(() => {
-    if (!recipientPublicKeyPEM.trim()) {
-      setImportedPublicKey(null);
-      setPublicKeyError(null);
-      return;
+  const getPasswordError = (): string | null => {
+    if (!password) return null;
+    if (password.length < 8) return 'Password must be at least 8 characters long.';
+    if (selectedMethod === 'standard' && confirmPassword && password !== confirmPassword) {
+      return 'Passwords do not match.';
     }
-    importRSAPublicKeyPEM(recipientPublicKeyPEM)
-      .then((key) => {
-        setImportedPublicKey(key);
-        setPublicKeyError(null);
-      })
-      .catch(() => {
-        setImportedPublicKey(null);
-        setPublicKeyError('Invalid RSA Public Key. Please ensure valid SPKI PEM format.');
-      });
-  }, [recipientPublicKeyPEM]);
+    return null;
+  };
+  const passwordError = getPasswordError();
 
   // Password Generator Handler
   const handleGeneratePassword = () => {
@@ -192,8 +145,10 @@ export const EncryptPage: React.FC = () => {
   const handleFileSelect = async (file: File) => {
     setErrorMessage(null);
     setEncryptionResult(null);
-    setScrambledImageUrl(null);
-    setScrambledBlob(null);
+    if (shuffleResult?.objectUrl) {
+      URL.revokeObjectURL(shuffleResult.objectUrl);
+    }
+    setShuffleResult(null);
 
     const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
     if (!validTypes.includes(file.type.toLowerCase())) {
@@ -230,154 +185,91 @@ export const EncryptPage: React.FC = () => {
 
   const handleRemoveImage = () => {
     if (imageDetails) URL.revokeObjectURL(imageDetails.previewUrl);
-    if (scrambledImageUrl) URL.revokeObjectURL(scrambledImageUrl);
+    if (shuffleResult?.objectUrl) URL.revokeObjectURL(shuffleResult.objectUrl);
     setImageDetails(null);
-    setScrambledImageUrl(null);
-    setScrambledBlob(null);
+    setShuffleResult(null);
     setEncryptionResult(null);
     setErrorMessage(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  // RSA Key Generation Actions
-  const handleGenerateRSAKeys = async () => {
-    setIsGeneratingKeyPair(true);
-    setKeyGenSuccessNotice(null);
-    try {
-      const keyPair = await generateRSAKeyPair(rsaKeySize);
-      const pubPem = await exportRSAPublicKeyPEM(keyPair.publicKey);
-      setGeneratedKeyPairPEMs({
-        publicPEM: pubPem,
-        privateKey: keyPair.privateKey,
-      });
-      setKeyGenSuccessNotice(`Generated new RSA-${rsaKeySize} key pair.`);
-    } catch {
-      setErrorMessage('Failed to generate RSA key pair.');
-    } finally {
-      setIsGeneratingKeyPair(false);
-    }
-  };
-
-  const handleDownloadGeneratedPublicKey = () => {
-    if (!generatedKeyPairPEMs) return;
-    const blob = new Blob([generatedKeyPairPEMs.publicPEM], { type: 'application/x-pem-file' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `evc_rsa_${rsaKeySize}_public.pem`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleDownloadProtectedPrivateKey = async () => {
-    if (!generatedKeyPairPEMs) return;
-    if (!privateKeyPassphrase || privateKeyPassphrase.length < 8) {
-      setErrorMessage('A passphrase of at least 8 characters is required to protect and export the private key.');
-      return;
-    }
-    try {
-      const protectedPem = await exportProtectedRSAPrivateKeyPEM(
-        generatedKeyPairPEMs.privateKey,
-        privateKeyPassphrase
-      );
-      const blob = new Blob([protectedPem], { type: 'application/x-pem-file' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `evc_rsa_${rsaKeySize}_private_encrypted.pem`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      setErrorMessage(null);
-    } catch {
-      setErrorMessage('Failed to export protected private key.');
-    }
-  };
-
-  // Pixel Shuffle Action
-  const handleShufflePixels = async () => {
+  // Pixel Shuffle Action (Block-based scrambling with PNG metadata)
+  const handleShuffleBlocks = async () => {
     if (!imageDetails?.imageData) {
       setErrorMessage('Please select an image first.');
       return;
     }
     if (!password || password.length < 8) {
-      setErrorMessage('Secret key of at least 8 characters is required for deterministic pixel shuffling.');
+      setErrorMessage('Please enter a password of at least 8 characters to scramble the image.');
       return;
     }
 
     setIsShuffling(true);
     setErrorMessage(null);
     try {
-      const scrambledData = await shuffleImageData(imageDetails.imageData, password);
-      const blob = await imageDataToBlob(scrambledData);
-      if (scrambledImageUrl) URL.revokeObjectURL(scrambledImageUrl);
-      const url = URL.createObjectURL(blob);
-      setScrambledBlob(blob);
-      setScrambledImageUrl(url);
+      if (shuffleResult?.objectUrl) URL.revokeObjectURL(shuffleResult.objectUrl);
+      const result = await scrambleImageToPNG(
+        imageDetails.imageData,
+        imageDetails.file.name,
+        imageDetails.file.type || 'image/png',
+        password
+      );
+      setShuffleResult(result);
     } catch (err: unknown) {
       console.error(err);
-      setErrorMessage('Failed to shuffle image pixels.');
+      setErrorMessage('Failed to scramble image blocks.');
     } finally {
       setIsShuffling(false);
     }
   };
 
   const handleDownloadScrambledPNG = () => {
-    if (!scrambledBlob || !imageDetails) return;
-    const url = URL.createObjectURL(scrambledBlob);
+    if (!shuffleResult) return;
     const a = document.createElement('a');
-    a.href = url;
-    a.download = `shuffled_${imageDetails.file.name.replace(/\.[^/.]+$/, '')}.png`;
+    a.href = shuffleResult.objectUrl;
+    a.download = shuffleResult.fileName;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
   };
 
-  // Encryption execution
+  const handleCreateProtectedShuffleEVC = async () => {
+    if (!imageDetails || !shuffleResult || isEncrypting) return;
+    setIsEncrypting(true);
+    setErrorMessage(null);
+    try {
+      const result = await encryptPixelShuffleEVC(
+        shuffleResult.blob,
+        imageDetails.file.name,
+        shuffleResult.width,
+        shuffleResult.height,
+        shuffleResult.blockSize,
+        password,
+        aesKeySize,
+        (step) => setProgressStatus(step)
+      );
+      setEncryptionResult(result);
+    } catch (err: unknown) {
+      console.error(err);
+      setErrorMessage(err instanceof Error ? err.message : 'Encryption failed.');
+    } finally {
+      setIsEncrypting(false);
+    }
+  };
+
+  // Standard Symmetric AES Encryption execution
   const executeEncryption = async () => {
-    if (!imageDetails || isEncrypting) return;
+    if (!imageDetails || !isSymmetricValid || isEncrypting) return;
     setIsEncrypting(true);
     setErrorMessage(null);
 
     try {
-      let result: EncryptionResult;
-
-      if (selectedMethod === 'pixel-shuffle') {
-        if (!scrambledBlob) {
-          throw new Error('Please scramble the image before creating the container.');
-        }
-        result = await encryptPixelShuffleEVC(
-          scrambledBlob,
-          imageDetails.file.name,
-          imageDetails.width,
-          imageDetails.height,
-          password,
-          aesKeySize,
-          (step) => setProgressStatus(step)
-        );
-      } else if (encryptionType === 'asymmetric') {
-        if (!importedPublicKey) {
-          throw new Error('Valid recipient RSA public key is required.');
-        }
-        result = await encryptImageRSA(
-          imageDetails.file,
-          importedPublicKey,
-          rsaKeySize,
-          (step) => setProgressStatus(step)
-        );
-      } else {
-        result = await encryptImage(
-          imageDetails.file,
-          password,
-          (step) => setProgressStatus(step),
-          aesKeySize
-        );
-      }
-
+      const result = await encryptImage(
+        imageDetails.file,
+        password,
+        (step) => setProgressStatus(step),
+        aesKeySize
+      );
       setEncryptionResult(result);
     } catch (err: unknown) {
       console.error(err);
@@ -388,11 +280,9 @@ export const EncryptPage: React.FC = () => {
   };
 
   const handleEncryptClick = () => {
-    if (selectedMethod === 'standard' && encryptionType === 'symmetric') {
-      if (isPasswordGenerated && !hasCopiedPassword) {
-        setShowUncopiedWarningModal(true);
-        return;
-      }
+    if (isPasswordGenerated && !hasCopiedPassword) {
+      setShowUncopiedWarningModal(true);
+      return;
     }
     executeEncryption();
   };
@@ -415,9 +305,8 @@ export const EncryptPage: React.FC = () => {
     setConfirmPassword('');
     setIsPasswordGenerated(false);
     setHasCopiedPassword(false);
+    setCopySuccess(false);
     setEncryptionResult(null);
-    setRecipientPublicKeyPEM('');
-    setImportedPublicKey(null);
   };
 
   return (
@@ -429,7 +318,7 @@ export const EncryptPage: React.FC = () => {
           Encrypt <span className="bg-gradient-to-r from-blue-400 to-purple-400 bg-clip-text text-transparent">Image</span>
         </h1>
         <p className="text-slate-400 max-w-xl mx-auto text-sm sm:text-base">
-          Client-side visual security supporting Standard Encryption (AES-GCM / RSA Hybrid) and Pixel Shuffle Mode.
+          Client-side visual security supporting Standard AES-GCM Encryption and Pixel Shuffle Mode.
         </p>
       </div>
 
@@ -445,7 +334,10 @@ export const EncryptPage: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <button
           type="button"
-          onClick={() => setSelectedMethod('standard')}
+          onClick={() => {
+            setSelectedMethod('standard');
+            setErrorMessage(null);
+          }}
           className={`p-5 rounded-2xl border text-left transition-all ${
             selectedMethod === 'standard'
               ? 'bg-blue-950/40 border-blue-500/60 shadow-lg shadow-blue-950/30 ring-1 ring-blue-500'
@@ -466,7 +358,7 @@ export const EncryptPage: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Symmetric AES (128/192/256) or Asymmetric RSA Hybrid (2048/3072/4096).
+                Symmetric AES-GCM authenticated encryption (128-bit, 192-bit, 256-bit).
               </p>
             </div>
           </div>
@@ -474,7 +366,10 @@ export const EncryptPage: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => setSelectedMethod('pixel-shuffle')}
+          onClick={() => {
+            setSelectedMethod('pixel-shuffle');
+            setErrorMessage(null);
+          }}
           className={`p-5 rounded-2xl border text-left transition-all ${
             selectedMethod === 'pixel-shuffle'
               ? 'bg-purple-950/40 border-purple-500/60 shadow-lg shadow-purple-950/30 ring-1 ring-purple-500'
@@ -490,7 +385,7 @@ export const EncryptPage: React.FC = () => {
             <div>
               <h3 className="font-bold text-white text-base">Pixel Shuffle Mode</h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Deterministic reversible pixel permutation with optional AES protection.
+                Image-to-image block rearrangement scrambled with your password.
               </p>
             </div>
           </div>
@@ -573,54 +468,19 @@ export const EncryptPage: React.FC = () => {
 
           {/* STEP 02 — CONFIGURATION & KEYS */}
           {selectedMethod === 'standard' ? (
-            /* STANDARD IMAGE ENCRYPTION SECTION */
-            <section className="glass-card p-6 sm:p-8 rounded-3xl space-y-6">
-              <div className="flex items-center space-x-3">
-                <div className="w-8 h-8 rounded-lg bg-purple-600/30 text-purple-400 border border-purple-500/40 flex items-center justify-center font-bold text-sm">
-                  02
+            /* STANDARD IMAGE ENCRYPTION (SYMMETRIC AES ONLY) */
+            <>
+              <section className="glass-card p-6 sm:p-8 rounded-3xl space-y-6">
+                <div className="flex items-center space-x-3">
+                  <div className="w-8 h-8 rounded-lg bg-purple-600/30 text-purple-400 border border-purple-500/40 flex items-center justify-center font-bold text-sm">
+                    02
+                  </div>
+                  <div>
+                    <h2 className="text-xl font-bold text-white">Symmetric Encryption (AES-GCM)</h2>
+                    <p className="text-xs text-slate-400">Select key length and secure your image with a secret key.</p>
+                  </div>
                 </div>
-                <div>
-                  <h2 className="text-xl font-bold text-white">Encryption Parameters</h2>
-                  <p className="text-xs text-slate-400">Choose between Symmetric AES or Asymmetric RSA Hybrid encryption.</p>
-                </div>
-              </div>
 
-              {/* Encryption Type Selector (AES vs RSA) */}
-              <div className="space-y-2">
-                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-                  Encryption Type
-                </label>
-                <div className="grid grid-cols-2 gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setEncryptionType('symmetric')}
-                    className={`py-3 px-4 rounded-xl border text-sm font-bold flex items-center justify-center space-x-2 transition-all ${
-                      encryptionType === 'symmetric'
-                        ? 'bg-blue-600 text-white border-blue-400 shadow-lg shadow-blue-900/40'
-                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-white'
-                    }`}
-                  >
-                    <Lock className="w-4 h-4" />
-                    <span>Symmetric (AES)</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setEncryptionType('asymmetric')}
-                    className={`py-3 px-4 rounded-xl border text-sm font-bold flex items-center justify-center space-x-2 transition-all ${
-                      encryptionType === 'asymmetric'
-                        ? 'bg-purple-600 text-white border-purple-400 shadow-lg shadow-purple-900/40'
-                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-white'
-                    }`}
-                  >
-                    <Cpu className="w-4 h-4" />
-                    <span>Asymmetric (RSA Hybrid)</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Symmetric AES Mode Controls */}
-              {encryptionType === 'symmetric' && (
                 <div className="space-y-6 pt-2">
                   {/* AES Key Size Selection */}
                   <div className="space-y-2">
@@ -769,7 +629,7 @@ export const EncryptPage: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Password Strength */}
+                  {/* Password Strength & Validation */}
                   {password && (
                     <div className="space-y-2 bg-slate-950/40 p-3.5 rounded-xl border border-slate-800">
                       <div className="flex items-center justify-between text-xs font-semibold">
@@ -792,179 +652,42 @@ export const EncryptPage: React.FC = () => {
                           style={{ width: `${strength.percentage}%` }}
                         />
                       </div>
+                      {passwordError && (
+                        <div className="flex items-center space-x-2 text-rose-400 text-xs font-semibold pt-1">
+                          <AlertCircle className="w-4 h-4" />
+                          <span>{passwordError}</span>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
-              )}
+              </section>
 
-              {/* Asymmetric RSA Mode Controls */}
-              {encryptionType === 'asymmetric' && (
-                <div className="space-y-6 pt-2">
-                  {/* RSA Key Size Selection */}
-                  <div className="space-y-2">
-                    <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-                      RSA Key Size
-                    </label>
-                    <div className="grid grid-cols-3 gap-3">
-                      {([2048, 3072, 4096] as RSAKeySize[]).map((size) => (
-                        <button
-                          key={size}
-                          type="button"
-                          onClick={() => setRsaKeySize(size)}
-                          className={`py-2.5 px-3 rounded-xl border text-xs sm:text-sm font-semibold transition-all ${
-                            rsaKeySize === size
-                              ? 'bg-purple-950/80 border-purple-500 text-purple-300 ring-1 ring-purple-500'
-                              : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-white'
-                          }`}
-                        >
-                          RSA-{size} {size === 2048 && <span className="text-[10px] block text-emerald-400">(Default)</span>}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Recipient Public Key Input */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-                        Recipient RSA Public Key (SPKI PEM)
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => publicKeyFileInputRef.current?.click()}
-                        className="text-xs text-blue-400 hover:underline"
-                      >
-                        Upload .pem file
-                      </button>
-                      <input
-                        type="file"
-                        ref={publicKeyFileInputRef}
-                        accept=".pem,.pub,.txt"
-                        className="hidden"
-                        onChange={async (e) => {
-                          const f = e.target.files?.[0];
-                          if (f) {
-                            const text = await f.text();
-                            setRecipientPublicKeyPEM(text);
-                          }
-                        }}
-                      />
-                    </div>
-                    <textarea
-                      rows={5}
-                      value={recipientPublicKeyPEM}
-                      onChange={(e) => setRecipientPublicKeyPEM(e.target.value)}
-                      placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"
-                      className="w-full p-3 rounded-xl glass-input text-xs font-mono"
-                    />
-                    {importedPublicKey && (
-                      <div className="flex items-center space-x-1.5 text-xs text-emerald-400 font-semibold">
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>Valid RSA Public Key loaded. Ready to encrypt.</span>
-                      </div>
-                    )}
-                    {publicKeyError && (
-                      <div className="flex items-center space-x-1.5 text-xs text-rose-400 font-semibold">
-                        <AlertCircle className="w-4 h-4" />
-                        <span>{publicKeyError}</span>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* RSA Key Pair Generation Tool */}
-                  <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-4">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center space-x-2 text-white font-bold text-sm">
-                        <Key className="w-4 h-4 text-purple-400" />
-                        <span>Recipient Key Generator Tool</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleGenerateRSAKeys}
-                        disabled={isGeneratingKeyPair}
-                        className="px-3.5 py-1.5 rounded-xl bg-purple-700 hover:bg-purple-600 text-white text-xs font-bold transition-all disabled:opacity-50"
-                      >
-                        {isGeneratingKeyPair ? 'Generating...' : `Generate RSA-${rsaKeySize} Key Pair`}
-                      </button>
-                    </div>
-
-                    {keyGenSuccessNotice && (
-                      <p className="text-xs text-emerald-400 font-semibold">{keyGenSuccessNotice}</p>
-                    )}
-
-                    {generatedKeyPairPEMs && (
-                      <div className="space-y-4 pt-2 border-t border-slate-800/80">
-                        {/* Public Key Actions */}
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              navigator.clipboard.writeText(generatedKeyPairPEMs.publicPEM);
-                              setCopiedPublicSuccess(true);
-                              setTimeout(() => setCopiedPublicSuccess(false), 2000);
-                            }}
-                            className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 hover:text-white flex items-center space-x-1.5"
-                          >
-                            {copiedPublicSuccess ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                            <span>{copiedPublicSuccess ? 'Copied Public Key!' : 'Copy Public Key'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleDownloadGeneratedPublicKey}
-                            className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 hover:text-white flex items-center space-x-1.5"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>Download Public Key (.pem)</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRecipientPublicKeyPEM(generatedKeyPairPEMs.publicPEM)}
-                            className="px-3 py-1.5 rounded-lg bg-blue-900/60 border border-blue-700/60 text-xs text-blue-200 hover:text-white"
-                          >
-                            Use as Recipient Key
-                          </button>
-                        </div>
-
-                        {/* Protected Private Key Export (Technical Correction 2) */}
-                        <div className="p-3.5 rounded-xl bg-purple-950/30 border border-purple-500/30 space-y-2">
-                          <span className="block text-xs font-bold text-amber-300">
-                            🔒 Export Protected Private Key (Passphrase Required)
-                          </span>
-                          <p className="text-[11px] text-slate-400">
-                            Private keys must be encrypted with a passphrase before export. Unprotected private keys are never stored or exported.
-                          </p>
-                          <div className="flex flex-col sm:flex-row gap-2">
-                            <div className="relative flex-1">
-                              <input
-                                type={showPrivPassphrase ? 'text' : 'password'}
-                                value={privateKeyPassphrase}
-                                onChange={(e) => setPrivateKeyPassphrase(e.target.value)}
-                                placeholder="Enter passphrase (min 8 chars) to protect private key"
-                                className="w-full px-3 py-2 rounded-lg glass-input text-xs font-mono"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => setShowPrivPassphrase(!showPrivPassphrase)}
-                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                              >
-                                {showPrivPassphrase ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                              </button>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={handleDownloadProtectedPrivateKey}
-                              className="px-3 py-2 rounded-lg bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold"
-                            >
-                              Download Protected Key (.pem)
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-            </section>
+              {/* STEP 03 — STANDARD AES ENCRYPT BUTTON */}
+              <div className="pt-2">
+                <button
+                  onClick={handleEncryptClick}
+                  disabled={!imageDetails || !isSymmetricValid || isEncrypting}
+                  className={`w-full py-4 rounded-2xl font-bold text-lg shadow-xl transition-all flex items-center justify-center space-x-3 ${
+                    !imageDetails || !isSymmetricValid || isEncrypting
+                      ? 'bg-slate-800/60 text-slate-500 cursor-not-allowed border border-slate-700/40'
+                      : 'bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 text-white hover:shadow-blue-500/30 hover:scale-[1.01] active:scale-[0.99]'
+                  }`}
+                >
+                  {isEncrypting ? (
+                    <>
+                      <RefreshCw className="w-6 h-6 animate-spin text-white" />
+                      <span>{progressStatus || 'Encrypting Payload...'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-6 h-6" />
+                      <span>{`🔒 Encrypt with AES-${aesKeySize}-GCM`}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </>
           ) : (
             /* PIXEL SHUFFLE MODE SECTION */
             <section className="glass-card p-6 sm:p-8 rounded-3xl space-y-6">
@@ -973,8 +696,10 @@ export const EncryptPage: React.FC = () => {
                   02
                 </div>
                 <div>
-                  <h2 className="text-xl font-bold text-white">Pixel Shuffle Configuration</h2>
-                  <p className="text-xs text-slate-400">Deterministic reversible permutation with exact bit recovery.</p>
+                  <h2 className="text-xl font-bold text-white">Pixel Shuffle Mode (Block Scrambling)</h2>
+                  <p className="text-xs text-slate-400">
+                    Divides your image into blocks and rearranges them with a password-derived permutation.
+                  </p>
                 </div>
               </div>
 
@@ -982,7 +707,7 @@ export const EncryptPage: React.FC = () => {
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
-                    Permutation Secret Key
+                    Secret Password
                   </label>
                   <button
                     type="button"
@@ -990,7 +715,7 @@ export const EncryptPage: React.FC = () => {
                     className="text-xs text-purple-400 hover:underline flex items-center space-x-1"
                   >
                     <Sparkles className="w-3 h-3" />
-                    <span>Generate Key</span>
+                    <span>Generate Secure Password</span>
                   </button>
                 </div>
                 <div className="relative">
@@ -999,9 +724,10 @@ export const EncryptPage: React.FC = () => {
                     value={password}
                     onChange={(e) => {
                       setPassword(e.target.value);
+                      setConfirmPassword(e.target.value);
                       setIsPasswordGenerated(false);
                     }}
-                    placeholder="Enter secret key to seed deterministic permutation"
+                    placeholder="Enter secret password (min 8 characters)"
                     className="w-full px-4 py-2.5 rounded-xl glass-input pr-10 text-sm font-mono"
                   />
                   <button
@@ -1012,107 +738,122 @@ export const EncryptPage: React.FC = () => {
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+
+                {password && (
+                  <div className="space-y-2 bg-slate-950/40 p-3 rounded-xl border border-slate-800">
+                    <div className="flex items-center justify-between text-xs font-semibold">
+                      <span className="text-slate-400">Password Strength:</span>
+                      <span className={
+                        strength.score === 'very-strong' ? 'text-cyan-400 font-extrabold' :
+                        strength.score === 'strong' ? 'text-emerald-400 font-bold' :
+                        strength.score === 'medium' ? 'text-amber-400 font-bold' : 'text-rose-400 font-bold'
+                      }>
+                        {strength.label}
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          strength.score === 'very-strong' ? 'bg-gradient-to-r from-emerald-400 via-cyan-400 to-indigo-400' :
+                          strength.score === 'strong' ? 'bg-emerald-500' :
+                          strength.score === 'medium' ? 'bg-amber-500' : 'bg-rose-500'
+                        }`}
+                        style={{ width: `${strength.percentage}%` }}
+                      />
+                    </div>
+                    {passwordError && (
+                      <div className="flex items-center space-x-2 text-rose-400 text-xs font-semibold pt-1">
+                        <AlertCircle className="w-4 h-4" />
+                        <span>{passwordError}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {/* Trigger Shuffle Button */}
+              {/* Trigger Scramble Button */}
               <button
                 type="button"
-                onClick={handleShufflePixels}
-                disabled={!imageDetails || !password || isShuffling}
-                className="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-sm flex items-center justify-center space-x-2 transition-all disabled:opacity-50"
+                onClick={handleShuffleBlocks}
+                disabled={!imageDetails || password.length < 8 || isShuffling}
+                className={`w-full py-4 rounded-2xl font-bold text-base shadow-xl transition-all flex items-center justify-center space-x-2 ${
+                  !imageDetails || password.length < 8 || isShuffling
+                    ? 'bg-slate-800/60 text-slate-500 cursor-not-allowed border border-slate-700/40'
+                    : 'bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white hover:scale-[1.01]'
+                }`}
               >
-                <Shuffle className="w-4 h-4" />
-                <span>{isShuffling ? 'Permuting Pixels...' : 'Scramble Image Pixels'}</span>
+                <Shuffle className="w-5 h-5" />
+                <span>{isShuffling ? 'Rearranging Image Blocks...' : '🔀 Scramble Image Blocks'}</span>
               </button>
 
-              {/* Scrambled vs Original Preview */}
-              {scrambledImageUrl && (
-                <div className="space-y-4 pt-2">
+              {/* Scrambled vs Original Preview & Download */}
+              {shuffleResult && (
+                <div className="space-y-5 pt-3 border-t border-slate-800/80 animate-fadeIn">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="p-3 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-2 text-center">
-                      <span className="text-xs font-bold text-slate-400 uppercase">Original Preview</span>
-                      <div className="h-48 rounded-xl overflow-hidden bg-slate-900 border border-slate-800 flex items-center justify-center">
+                      <span className="text-xs font-bold text-slate-400 uppercase">Original Image</span>
+                      <div className="h-56 rounded-xl overflow-hidden bg-slate-900 border border-slate-800 flex items-center justify-center">
                         <img src={imageDetails?.previewUrl} alt="Original" className="h-full object-contain mx-auto" />
                       </div>
                     </div>
 
                     <div className="p-3 rounded-2xl bg-purple-950/30 border border-purple-500/40 space-y-2 text-center">
-                      <span className="text-xs font-bold text-purple-300 uppercase">Scrambled Preview</span>
-                      <div className="h-48 rounded-xl overflow-hidden bg-slate-900 border border-purple-900/50 flex items-center justify-center">
-                        <img src={scrambledImageUrl} alt="Scrambled" className="h-full object-contain mx-auto" />
+                      <span className="text-xs font-bold text-purple-300 uppercase">
+                        Scrambled Output ({shuffleResult.blockSize}×{shuffleResult.blockSize}px Blocks)
+                      </span>
+                      <div className="h-56 rounded-xl overflow-hidden bg-slate-900 border border-purple-900/50 flex items-center justify-center">
+                        <img src={shuffleResult.objectUrl} alt="Scrambled blocks" className="h-full object-contain mx-auto" />
                       </div>
                     </div>
                   </div>
 
-                  <div className="flex justify-end">
+                  {/* Primary PNG Download Button */}
+                  <button
+                    type="button"
+                    onClick={handleDownloadScrambledPNG}
+                    className="w-full py-4 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-lg shadow-xl shadow-emerald-950/50 flex items-center justify-center space-x-3 transition-all hover:scale-[1.01]"
+                  >
+                    <Download className="w-6 h-6" />
+                    <span>⬇ Download Scrambled PNG</span>
+                  </button>
+
+                  {/* Secondary Actions: Optional AES-GCM .EVC Protection & Go to Decrypt */}
+                  <div className="flex flex-col sm:flex-row gap-3">
                     <button
                       type="button"
-                      onClick={handleDownloadScrambledPNG}
-                      className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-bold border border-slate-700 flex items-center space-x-1.5"
+                      onClick={handleCreateProtectedShuffleEVC}
+                      disabled={isEncrypting}
+                      className="flex-1 py-3 px-4 rounded-xl bg-blue-950/60 hover:bg-blue-900/60 text-blue-300 border border-blue-800/40 text-xs sm:text-sm font-semibold flex items-center justify-center space-x-2 transition-all"
                     >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Download Scrambled PNG Only</span>
+                      <Lock className="w-4 h-4" />
+                      <span>{isEncrypting ? (progressStatus || 'Protecting...') : 'Also Download AES-GCM (.EVC)'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => navigate('/decrypt')}
+                      className="flex-1 py-3 px-4 rounded-xl bg-purple-950/60 hover:bg-purple-900/60 text-purple-300 border border-purple-800/40 text-xs sm:text-sm font-semibold flex items-center justify-center space-x-2 transition-all"
+                    >
+                      <span>Go to Decrypt</span>
+                      <ArrowRight className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
               )}
 
               {/* Transparency & Security Notice */}
-              <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-500/40 text-amber-200 text-xs space-y-2">
+              <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-500/40 text-amber-200 text-xs space-y-1.5">
                 <div className="flex items-center space-x-2 font-bold text-amber-300">
                   <AlertTriangle className="w-4 h-4 flex-shrink-0" />
-                  <span>Important Security Clarification</span>
+                  <span>Important Security Notice</span>
                 </div>
                 <p className="leading-relaxed">
-                  Pixel shuffling alone is a visual permutation and NOT mathematical encryption. 
-                  For secure transmission across public networks, enable AES-GCM container protection below so the receiver can decrypt and invert the permutation safely.
+                  Pixel rearrangement alone is a visual transformation and NOT secure encryption. 
+                  Authenticated metadata is embedded in the PNG for verification and reversal; if full cryptographic confidentiality of the image pixels is required, use the AES-GCM (.EVC) protection option or Standard Image Encryption.
                 </p>
-                <div className="pt-2 flex items-center space-x-2">
-                  <input
-                    type="checkbox"
-                    id="protectAES"
-                    checked={protectShuffleWithAES}
-                    onChange={(e) => setProtectShuffleWithAES(e.target.checked)}
-                    className="w-4 h-4 rounded text-purple-600 focus:ring-purple-500 bg-slate-900 border-slate-700"
-                  />
-                  <label htmlFor="protectAES" className="text-xs font-bold text-white cursor-pointer">
-                    Protect with AES-GCM (Recommended for secure sharing)
-                  </label>
-                </div>
               </div>
             </section>
           )}
-
-          {/* STEP 03 — ENCRYPT & DOWNLOAD TRIGGER */}
-          <div className="pt-2">
-            <button
-              onClick={handleEncryptClick}
-              disabled={!isFormValid || isEncrypting}
-              className={`w-full py-4 rounded-2xl font-bold text-lg shadow-xl transition-all flex items-center justify-center space-x-3 ${
-                !isFormValid || isEncrypting
-                  ? 'bg-slate-800/60 text-slate-500 cursor-not-allowed border border-slate-700/40'
-                  : 'bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 text-white hover:shadow-blue-500/30 hover:scale-[1.01] active:scale-[0.99]'
-              }`}
-            >
-              {isEncrypting ? (
-                <>
-                  <RefreshCw className="w-6 h-6 animate-spin text-white" />
-                  <span>{progressStatus || 'Encrypting Payload...'}</span>
-                </>
-              ) : (
-                <>
-                  <Lock className="w-6 h-6" />
-                  <span>
-                    {selectedMethod === 'pixel-shuffle'
-                      ? '🔒 Create Protected .EVC File'
-                      : encryptionType === 'asymmetric'
-                      ? `🔒 Encrypt with RSA-${rsaKeySize} Hybrid`
-                      : `🔒 Encrypt with AES-${aesKeySize}-GCM`}
-                  </span>
-                </>
-              )}
-            </button>
-          </div>
 
         </div>
       ) : (
@@ -1132,16 +873,14 @@ export const EncryptPage: React.FC = () => {
             <div>
               <span className="text-slate-500 text-xs block uppercase font-bold">Method</span>
               <span className="text-white font-semibold">
-                {selectedMethod === 'pixel-shuffle' ? 'Pixel Shuffle Mode' : 'Standard Image Encryption'}
+                {selectedMethod === 'pixel-shuffle' ? 'Pixel Shuffle Mode (AES-GCM Protected)' : 'Standard Image Encryption'}
               </span>
             </div>
             <div>
               <span className="text-slate-500 text-xs block uppercase font-bold">Algorithm</span>
               <span className="text-purple-300 font-semibold">
                 {selectedMethod === 'pixel-shuffle'
-                  ? `Pixel Shuffle + AES-${aesKeySize}-GCM`
-                  : encryptionType === 'asymmetric'
-                  ? `RSA-OAEP-${rsaKeySize} + AES-256-GCM`
+                  ? `Block Shuffle + AES-${aesKeySize}-GCM`
                   : `AES-${aesKeySize}-GCM (Authenticated)`}
               </span>
             </div>

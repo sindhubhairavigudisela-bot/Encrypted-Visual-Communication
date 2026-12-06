@@ -3,20 +3,23 @@
  * Uses Browser Web Crypto API (window.crypto.subtle)
  * Supported Algorithms:
  *  - Symmetric: AES-GCM (128-bit, 192-bit, 256-bit) via PBKDF2 (SHA-256, 100,000 iterations)
- *  - Asymmetric: RSA-OAEP (2048-bit, 3072-bit, 4096-bit) Hybrid with AES-GCM 256-bit
- *  - Passphrase-Protected RSA Private Key Export/Import
+ *  - Pixel Shuffle Mode: Password-derived reproducible block permutation with AES-GCM authenticated metadata
  *  - Full backward compatibility with existing .evc container formats
  */
 
 import {
+  chooseBlockSize,
   deriveShuffleSeed,
-  generatePermutationMap,
+  scrambleImageDataBlocks,
+  unscrambleImageDataBlocks,
+  embedPNGTextChunk,
+  extractPNGTextChunk,
+  fileToImageData,
+  imageDataToBlob,
 } from './pixelShuffle.ts';
 
 export type AESKeySize = 128 | 192 | 256;
-export type RSAKeySize = 2048 | 3072 | 4096;
 export type EncryptionMethod = 'standard' | 'pixel-shuffle';
-export type EncryptionType = 'symmetric' | 'asymmetric';
 
 export interface EVCMetadata {
   originalName: string;
@@ -26,15 +29,16 @@ export interface EVCMetadata {
   // Versioning and algorithm identifiers
   version?: number; // 1 for legacy, 2 for enhanced
   method?: EncryptionMethod; // default 'standard'
-  encryptionType?: EncryptionType; // default 'symmetric'
-  algorithm?: string; // 'AES-GCM' | 'RSA-OAEP+AES-GCM'
-  keySize?: number; // 128 | 192 | 256 | 2048 | 3072 | 4096
-  encryptedKey?: string; // Base64-encoded encrypted AES key for RSA hybrid
+  encryptionType?: 'symmetric' | 'asymmetric'; // preserved for legacy error detection
+  algorithm?: string; // 'AES-GCM'
+  keySize?: number; // 128 | 192 | 256
   pixelShuffle?: {
     enabled: boolean;
     protectedWithAES: boolean;
     width: number;
     height: number;
+    blockSize?: number;
+    shuffleSalt?: string; // Base64 salt used for block permutation
   };
 }
 
@@ -53,6 +57,32 @@ export interface DecryptionResult {
   objectUrl: string;
 }
 
+export interface PixelShufflePNGResult {
+  blob: Blob;
+  fileName: string;
+  objectUrl: string;
+  width: number;
+  height: number;
+  blockSize: number;
+}
+
+interface PixelShufflePNGEnvelope {
+  v: number;
+  alg: 'EVC-BLOCK-SHUFFLE';
+  salt: string;
+  iv: string;
+  ct: string;
+}
+
+interface PixelShuffleInnerMetadata {
+  originalName: string;
+  originalMimeType: string;
+  width: number;
+  height: number;
+  blockSize: number;
+  timestamp: number;
+}
+
 export interface PasswordStrength {
   score: 'weak' | 'medium' | 'strong' | 'very-strong';
   label: string;
@@ -64,6 +94,7 @@ const MAGIC_BYTES = new Uint8Array([0x45, 0x56, 0x43, 0x31]); // "EVC1"
 const SALT_SIZE = 16;
 const IV_SIZE = 12;
 const PBKDF2_ITERATIONS = 100000;
+export const PIXEL_SHUFFLE_PNG_KEYWORD = 'EVC-Shuffle';
 
 // Helper: Base64 encoding / decoding
 export function arrayBufferToBase64(buffer: ArrayBuffer | Uint8Array): string {
@@ -95,7 +126,7 @@ export async function deriveKey(
 ): Promise<CryptoKey> {
   const encoder = new TextEncoder();
   const passwordBytes = encoder.encode(password);
-  
+
   const cleanSalt = salt.byteOffset === 0 && salt.byteLength === salt.buffer.byteLength
     ? salt
     : salt.slice();
@@ -202,256 +233,186 @@ export async function encryptImage(
 }
 
 /**
- * Generates an RSA-OAEP key pair with SHA-256 for asymmetric hybrid encryption.
- * Supports modulusLength: 2048, 3072, 4096 bits.
+ * Scrambles an image's blocks using a password-derived reproducible permutation
+ * and embeds AES-GCM authenticated metadata into the output PNG file.
  */
-export async function generateRSAKeyPair(
-  modulusLength: RSAKeySize = 2048
-): Promise<CryptoKeyPair> {
+export async function scrambleImageToPNG(
+  imageData: ImageData,
+  originalName: string,
+  originalMimeType: string,
+  password: string
+): Promise<PixelShufflePNGResult> {
   const cryptoObj = (typeof window !== 'undefined' && window.crypto) || globalThis.crypto;
-  return cryptoObj.subtle.generateKey(
-    {
-      name: "RSA-OAEP",
-      modulusLength: modulusLength,
-      publicExponent: new Uint8Array([1, 0, 1]), // 65537
-      hash: "SHA-256",
-    },
-    true,
-    ["encrypt", "decrypt"]
-  );
-}
+  const { width, height } = imageData;
+  const blockSize = chooseBlockSize(width, height);
 
-/**
- * Exports an RSA Public Key in standard SPKI PEM format.
- */
-export async function exportRSAPublicKeyPEM(publicKey: CryptoKey): Promise<string> {
-  const cryptoObj = (typeof window !== 'undefined' && window.crypto) || globalThis.crypto;
-  const spki = await cryptoObj.subtle.exportKey("spki", publicKey);
-  const b64 = arrayBufferToBase64(spki);
-  const formatted = b64.match(/.{1,64}/g)?.join('\n') || b64;
-  return `-----BEGIN PUBLIC KEY-----\n${formatted}\n-----END PUBLIC KEY-----`;
-}
-
-/**
- * Imports an RSA Public Key from SPKI PEM format.
- */
-export async function importRSAPublicKeyPEM(pem: string): Promise<CryptoKey> {
-  const cryptoObj = (typeof window !== 'undefined' && window.crypto) || globalThis.crypto;
-  const cleaned = pem
-    .replace(/-----BEGIN PUBLIC KEY-----/g, '')
-    .replace(/-----END PUBLIC KEY-----/g, '')
-    .replace(/\s+/g, '');
-  if (!cleaned) throw new Error("Invalid or empty Public Key PEM.");
-  const der = base64ToArrayBuffer(cleaned);
-  return cryptoObj.subtle.importKey(
-    "spki",
-    der,
-    {
-      name: "RSA-OAEP",
-      hash: "SHA-256",
-    },
-    true,
-    ["encrypt"]
-  );
-}
-
-/**
- * Exports an RSA Private Key PROTECTED with a user-provided passphrase.
- * Encrypts PKCS#8 private key bytes using AES-GCM 256-bit derived via PBKDF2/SHA-256.
- * Never exports an unprotected private key.
- */
-export async function exportProtectedRSAPrivateKeyPEM(
-  privateKey: CryptoKey,
-  passphrase: string
-): Promise<string> {
-  if (!passphrase || passphrase.length < 8) {
-    throw new Error("A passphrase of at least 8 characters is required to protect the private key.");
-  }
-  const cryptoObj = (typeof window !== 'undefined' && window.crypto) || globalThis.crypto;
-  
-  // 1. Export raw PKCS#8 bytes
-  const pkcs8 = await cryptoObj.subtle.exportKey("pkcs8", privateKey);
-
-  // 2. Encrypt the PKCS#8 bytes with AES-GCM
   const salt = cryptoObj.getRandomValues(new Uint8Array(SALT_SIZE));
   const iv = cryptoObj.getRandomValues(new Uint8Array(IV_SIZE));
-  const derivedKey = await deriveKey(passphrase, salt, 256);
 
-  const encryptedBytes = await cryptoObj.subtle.encrypt(
-    { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
-    derivedKey,
-    pkcs8
-  );
+  // Derive permutation seed and scramble image blocks
+  const seed = await deriveShuffleSeed(password, salt, `${width}x${height}x${blockSize}`);
+  const scrambledImageData = scrambleImageDataBlocks(imageData, seed, blockSize);
+  const rawPngBlob = await imageDataToBlob(scrambledImageData);
+  const rawPngBuffer = await rawPngBlob.arrayBuffer();
 
-  // 3. Envelope: [16B salt] [12B IV] [encrypted PKCS#8]
-  const envelope = new Uint8Array(SALT_SIZE + IV_SIZE + encryptedBytes.byteLength);
-  envelope.set(salt, 0);
-  envelope.set(iv, SALT_SIZE);
-  envelope.set(new Uint8Array(encryptedBytes), SALT_SIZE + IV_SIZE);
-
-  const b64 = arrayBufferToBase64(envelope);
-  const formatted = b64.match(/.{1,64}/g)?.join('\n') || b64;
-  return `-----BEGIN ENCRYPTED PRIVATE KEY-----\n${formatted}\n-----END ENCRYPTED PRIVATE KEY-----`;
-}
-
-/**
- * Imports an RSA Private Key from a passphrase-protected PEM file.
- */
-export async function importProtectedRSAPrivateKeyPEM(
-  pem: string,
-  passphrase: string
-): Promise<CryptoKey> {
-  if (!passphrase) {
-    throw new Error("Passphrase is required to unlock the protected private key.");
-  }
-  const cryptoObj = (typeof window !== 'undefined' && window.crypto) || globalThis.crypto;
-  const cleaned = pem
-    .replace(/-----BEGIN ENCRYPTED PRIVATE KEY-----/g, '')
-    .replace(/-----END ENCRYPTED PRIVATE KEY-----/g, '')
-    .replace(/\s+/g, '');
-
-  if (!cleaned) throw new Error("Invalid or empty Private Key PEM.");
-
-  const envelope = new Uint8Array(base64ToArrayBuffer(cleaned));
-  if (envelope.byteLength < SALT_SIZE + IV_SIZE + 16) {
-    throw new Error("Invalid or corrupted encrypted private key container.");
-  }
-
-  const salt = envelope.slice(0, SALT_SIZE);
-  const iv = envelope.slice(SALT_SIZE, SALT_SIZE + IV_SIZE);
-  const ciphertext = envelope.slice(SALT_SIZE + IV_SIZE);
-
-  const derivedKey = await deriveKey(passphrase, salt, 256);
-
-  let decryptedPkcs8: ArrayBuffer;
-  try {
-    decryptedPkcs8 = await cryptoObj.subtle.decrypt(
-      { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
-      derivedKey,
-      ciphertext.buffer as ArrayBuffer
-    );
-  } catch {
-    throw new Error("Incorrect passphrase for private key or corrupted key file.");
-  }
-
-  return cryptoObj.subtle.importKey(
-    "pkcs8",
-    decryptedPkcs8,
-    {
-      name: "RSA-OAEP",
-      hash: "SHA-256",
-    },
-    true,
-    ["decrypt"]
-  );
-}
-
-/**
- * Encrypts an image File using Asymmetric RSA Hybrid Encryption:
- * 1. Generates an ephemeral 256-bit AES-GCM key.
- * 2. Encrypts the raw image bytes with AES-GCM.
- * 3. Encrypts the ephemeral AES key with the recipient's RSA public key using RSA-OAEP.
- * 4. Stores encrypted AES key and ciphertext in the standard .evc container.
- */
-export async function encryptImageRSA(
-  file: File,
-  recipientPublicKey: CryptoKey,
-  rsaKeySize: RSAKeySize,
-  onProgress?: (step: string) => void
-): Promise<EncryptionResult> {
-  onProgress?.("Preparing image...");
-  const imageArrayBuffer = await file.arrayBuffer();
-
-  const cryptoObj = (typeof window !== 'undefined' && window.crypto) || globalThis.crypto;
-
-  onProgress?.("Generating ephemeral AES key...");
-  const aesRawKey = cryptoObj.getRandomValues(new Uint8Array(32)); // 256 bits
-  const aesKey = await cryptoObj.subtle.importKey(
-    "raw",
-    aesRawKey.buffer as ArrayBuffer,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"]
-  );
-
-  onProgress?.("Encrypting image with AES-GCM...");
-  const iv = cryptoObj.getRandomValues(new Uint8Array(IV_SIZE));
-  const ciphertextBuffer = await cryptoObj.subtle.encrypt(
-    { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
-    aesKey,
-    imageArrayBuffer
-  );
-
-  onProgress?.("Encrypting AES key with RSA-OAEP...");
-  const encryptedAesKeyBuffer = await cryptoObj.subtle.encrypt(
-    { name: "RSA-OAEP" },
-    recipientPublicKey,
-    aesRawKey.buffer as ArrayBuffer
-  );
-
-  onProgress?.("Creating EVC container...");
-  const dummySalt = cryptoObj.getRandomValues(new Uint8Array(SALT_SIZE));
-
-  const metadata: EVCMetadata = {
-    version: 2,
-    method: 'standard',
-    encryptionType: 'asymmetric',
-    algorithm: 'RSA-OAEP+AES-GCM',
-    keySize: rsaKeySize,
-    encryptedKey: arrayBufferToBase64(encryptedAesKeyBuffer),
-    originalName: file.name,
-    mimeType: file.type || "image/png",
-    size: file.size,
+  // Encrypt & authenticate inner metadata with AES-256-GCM
+  const innerMeta: PixelShuffleInnerMetadata = {
+    originalName,
+    originalMimeType: originalMimeType || 'image/png',
+    width,
+    height,
+    blockSize,
     timestamp: Date.now(),
   };
+  const innerBytes = new TextEncoder().encode(JSON.stringify(innerMeta));
+  const metaKey = await deriveKey(password, salt, 256);
+  const encryptedMeta = await cryptoObj.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv.buffer as ArrayBuffer },
+    metaKey,
+    innerBytes
+  );
 
-  const metadataJson = JSON.stringify(metadata);
-  const metadataBytes = new TextEncoder().encode(metadataJson);
+  const envelope: PixelShufflePNGEnvelope = {
+    v: 2,
+    alg: 'EVC-BLOCK-SHUFFLE',
+    salt: arrayBufferToBase64(salt),
+    iv: arrayBufferToBase64(iv),
+    ct: arrayBufferToBase64(encryptedMeta),
+  };
 
-  const containerSize =
-    4 + 2 + SALT_SIZE + 2 + IV_SIZE + 4 + metadataBytes.byteLength + ciphertextBuffer.byteLength;
+  const finalPngBuffer = embedPNGTextChunk(
+    rawPngBuffer,
+    PIXEL_SHUFFLE_PNG_KEYWORD,
+    JSON.stringify(envelope)
+  );
 
-  const containerBuffer = new ArrayBuffer(containerSize);
-  const view = new DataView(containerBuffer);
-  const uint8View = new Uint8Array(containerBuffer);
-
-  let offset = 0;
-  uint8View.set(MAGIC_BYTES, offset); offset += 4;
-  view.setUint16(offset, SALT_SIZE, false); offset += 2;
-  uint8View.set(dummySalt, offset); offset += SALT_SIZE;
-  view.setUint16(offset, IV_SIZE, false); offset += 2;
-  uint8View.set(iv, offset); offset += IV_SIZE;
-  view.setUint32(offset, metadataBytes.byteLength, false); offset += 4;
-  uint8View.set(metadataBytes, offset); offset += metadataBytes.byteLength;
-  uint8View.set(new Uint8Array(ciphertextBuffer), offset);
-
-  onProgress?.("Encryption complete");
-
-  const evcBlob = new Blob([containerBuffer], { type: "application/octet-stream" });
-  const evcFileName = file.name.replace(/\.[^/.]+$/, "") + ".evc";
+  const blob = new Blob([finalPngBuffer], { type: 'image/png' });
+  const fileName = `shuffled_${originalName.replace(/\.[^/.]+$/, '')}.png`;
+  const objectUrl = URL.createObjectURL(blob);
 
   return {
-    blob: evcBlob,
-    evcFileName,
-    originalName: file.name,
-    encryptedSize: evcBlob.size,
+    blob,
+    fileName,
+    objectUrl,
+    width,
+    height,
+    blockSize,
   };
 }
 
 /**
- * Encrypts a Pixel-Shuffled image file or blob into an authenticated .evc container.
+ * Inspects a PNG ArrayBuffer for valid EVC Block Shuffle metadata.
+ */
+export function inspectPixelShufflePNG(pngBuffer: ArrayBuffer): {
+  valid: boolean;
+  envelope?: PixelShufflePNGEnvelope;
+  error?: string;
+} {
+  const text = extractPNGTextChunk(pngBuffer, PIXEL_SHUFFLE_PNG_KEYWORD);
+  if (!text) {
+    return {
+      valid: false,
+      error: 'This PNG image does not contain EVC Pixel Shuffle metadata. Please upload a scrambled PNG created by EVC or a .evc encrypted file.',
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(text) as PixelShufflePNGEnvelope;
+    if (
+      parsed.v !== 2 ||
+      parsed.alg !== 'EVC-BLOCK-SHUFFLE' ||
+      typeof parsed.salt !== 'string' ||
+      typeof parsed.iv !== 'string' ||
+      typeof parsed.ct !== 'string'
+    ) {
+      return { valid: false, error: 'Corrupted or unsupported EVC Pixel Shuffle PNG metadata.' };
+    }
+    return { valid: true, envelope: parsed };
+  } catch {
+    return { valid: false, error: 'Unable to parse EVC Pixel Shuffle metadata from PNG.' };
+  }
+}
+
+/**
+ * Reverses block scrambling on a downloaded EVC scrambled PNG file after authenticating
+ * the embedded metadata with the entered password.
+ */
+export async function decryptPixelShufflePNG(
+  pngFile: File | Blob,
+  pngBuffer: ArrayBuffer,
+  password: string
+): Promise<DecryptionResult> {
+  const inspection = inspectPixelShufflePNG(pngBuffer);
+  if (!inspection.valid || !inspection.envelope) {
+    throw new Error(inspection.error || 'Invalid scrambled PNG file.');
+  }
+
+  const { salt: saltB64, iv: ivB64, ct: ctB64 } = inspection.envelope;
+  const cryptoObj = (typeof window !== 'undefined' && window.crypto) || globalThis.crypto;
+
+  let innerMeta: PixelShuffleInnerMetadata;
+  let salt: Uint8Array;
+  try {
+    salt = new Uint8Array(base64ToArrayBuffer(saltB64));
+    const iv = new Uint8Array(base64ToArrayBuffer(ivB64));
+    const ct = base64ToArrayBuffer(ctB64);
+
+    const metaKey = await deriveKey(password, salt, 256);
+    const decryptedBytes = await cryptoObj.subtle.decrypt(
+      { name: 'AES-GCM', iv: iv.buffer as ArrayBuffer },
+      metaKey,
+      ct
+    );
+    innerMeta = JSON.parse(new TextDecoder().decode(decryptedBytes)) as PixelShuffleInnerMetadata;
+  } catch {
+    throw new Error(
+      'Unable to Decrypt — The secret key is incorrect or the scrambled PNG metadata has been corrupted.'
+    );
+  }
+
+  const { imageData, width, height } = await fileToImageData(pngFile);
+  if (width !== innerMeta.width || height !== innerMeta.height) {
+    throw new Error(
+      `Image dimensions (${width}×${height}) do not match the scrambled metadata (${innerMeta.width}×${innerMeta.height}).`
+    );
+  }
+
+  const seed = await deriveShuffleSeed(
+    password,
+    salt,
+    `${innerMeta.width}x${innerMeta.height}x${innerMeta.blockSize}`
+  );
+  const restoredData = unscrambleImageDataBlocks(imageData, seed, innerMeta.blockSize);
+  const restoredBlob = await imageDataToBlob(restoredData);
+  const objectUrl = URL.createObjectURL(restoredBlob);
+
+  const baseName = innerMeta.originalName.replace(/\.[^/.]+$/, '');
+  const restoredName = `${baseName}.png`;
+
+  return {
+    blob: restoredBlob,
+    originalName: restoredName,
+    mimeType: 'image/png',
+    size: restoredBlob.size,
+    objectUrl,
+  };
+}
+
+/**
+ * Encrypts a block-scrambled PNG blob into an authenticated .evc container for full pixel confidentiality.
  */
 export async function encryptPixelShuffleEVC(
-  shuffledBlob: Blob,
+  scrambledBlob: Blob,
   originalFileName: string,
   width: number,
   height: number,
+  blockSize: number,
   password: string,
   keySize: AESKeySize = 256,
   onProgress?: (step: string) => void
 ): Promise<EncryptionResult> {
-  onProgress?.("Preparing shuffled image payload...");
-  const imageArrayBuffer = await shuffledBlob.arrayBuffer();
+  onProgress?.("Preparing scrambled image payload...");
+  const imageArrayBuffer = await scrambledBlob.arrayBuffer();
 
   const cryptoObj = (typeof window !== 'undefined' && window.crypto) || globalThis.crypto;
 
@@ -460,7 +421,7 @@ export async function encryptPixelShuffleEVC(
   const iv = cryptoObj.getRandomValues(new Uint8Array(IV_SIZE));
   const key = await deriveKey(password, salt, keySize);
 
-  onProgress?.(`Encrypting shuffled payload with AES-${keySize}-GCM...`);
+  onProgress?.(`Encrypting scrambled payload with AES-${keySize}-GCM...`);
   const ciphertextBuffer = await cryptoObj.subtle.encrypt(
     { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
     key,
@@ -475,14 +436,15 @@ export async function encryptPixelShuffleEVC(
     algorithm: 'AES-GCM',
     keySize: keySize,
     originalName: originalFileName,
-    mimeType: shuffledBlob.type || 'image/png',
-    size: shuffledBlob.size,
+    mimeType: scrambledBlob.type || 'image/png',
+    size: scrambledBlob.size,
     timestamp: Date.now(),
     pixelShuffle: {
       enabled: true,
       protectedWithAES: true,
       width,
       height,
+      blockSize,
     },
   };
 
@@ -573,13 +535,11 @@ export function inspectEVCHeader(arrayBuffer: ArrayBuffer): {
  * Handles:
  *  - Legacy AES-256 .evc files (full backward compatibility)
  *  - Enhanced AES-128, AES-192, and AES-256 files
- *  - RSA hybrid encrypted files using recipient private key
- *  - Protected Pixel Shuffle files using secret key + inverse permutation
+ *  - Protected Pixel Shuffle .evc files (AES-GCM decryption + block un-scrambling)
  */
 export async function decryptEVC(
   evcArrayBuffer: ArrayBuffer,
-  credential: string | CryptoKey,
-  privateKeyPassphrase?: string
+  password: string
 ): Promise<DecryptionResult> {
   const header = inspectEVCHeader(evcArrayBuffer);
   if (!header.valid || !header.metadata) {
@@ -587,6 +547,10 @@ export async function decryptEVC(
   }
 
   const metadata = header.metadata;
+  if (metadata.encryptionType === 'asymmetric') {
+    throw new Error("Asymmetric encryption is no longer supported. Please use Symmetric AES encryption.");
+  }
+
   const view = new DataView(evcArrayBuffer);
   const uint8View = new Uint8Array(evcArrayBuffer);
 
@@ -610,120 +574,21 @@ export async function decryptEVC(
   const cryptoObj = (typeof window !== 'undefined' && window.crypto) || globalThis.crypto;
 
   try {
-    let decryptedArrayBuffer: ArrayBuffer;
+    const keySize = (metadata.keySize as AESKeySize) || 256;
+    const key = await deriveKey(password, salt, keySize);
 
-    if (metadata.encryptionType === 'asymmetric') {
-      // RSA Hybrid Decryption
-      if (!metadata.encryptedKey) {
-        throw new Error("Missing encrypted AES key in asymmetric container metadata.");
-      }
+    const decryptedArrayBuffer = await cryptoObj.subtle.decrypt(
+      { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
+      key,
+      ciphertext.buffer as ArrayBuffer
+    );
 
-      let privateKey: CryptoKey;
-      if (typeof credential === 'string') {
-        // PEM string provided
-        if (credential.includes('ENCRYPTED PRIVATE KEY')) {
-          if (!privateKeyPassphrase) {
-            throw new Error("Passphrase required to unlock the protected private key.");
-          }
-          privateKey = await importProtectedRSAPrivateKeyPEM(credential, privateKeyPassphrase);
-        } else {
-          throw new Error("Private keys must be encrypted with a passphrase.");
-        }
-      } else {
-        privateKey = credential;
-      }
-
-      // Decrypt the ephemeral AES key
-      const encryptedAesKeyBuffer = base64ToArrayBuffer(metadata.encryptedKey);
-      const aesRawKey = await cryptoObj.subtle.decrypt(
-        { name: "RSA-OAEP" },
-        privateKey,
-        encryptedAesKeyBuffer
-      );
-
-      // Import the recovered AES key
-      const aesKey = await cryptoObj.subtle.importKey(
-        "raw",
-        aesRawKey,
-        { name: "AES-GCM", length: 256 },
-        false,
-        ["decrypt"]
-      );
-
-      // Decrypt image bytes with AES-GCM
-      decryptedArrayBuffer = await cryptoObj.subtle.decrypt(
-        { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
-        aesKey,
-        ciphertext.buffer as ArrayBuffer
-      );
-
-    } else {
-      // Symmetric AES (or Legacy EVC1 file)
-      if (typeof credential !== 'string') {
-        throw new Error("Password must be a text string for symmetric decryption.");
-      }
-
-      const keySize = (metadata.keySize as AESKeySize) || 256;
-      const key = await deriveKey(credential, salt, keySize);
-
-      decryptedArrayBuffer = await cryptoObj.subtle.decrypt(
-        { name: "AES-GCM", iv: iv.buffer as ArrayBuffer },
-        key,
-        ciphertext.buffer as ArrayBuffer
-      );
-
-      // If Pixel Shuffle was applied, reverse the permutation
-      if (metadata.method === 'pixel-shuffle' && metadata.pixelShuffle?.enabled) {
-        const { width, height } = metadata.pixelShuffle;
-        // In browser context with canvas, restore original image
-        if (typeof document !== 'undefined' && typeof window !== 'undefined') {
-          const scrambledBlob = new Blob([decryptedArrayBuffer], { type: metadata.mimeType });
-          const img = new Image();
-          const imgUrl = URL.createObjectURL(scrambledBlob);
-          await new Promise<void>((resolve, reject) => {
-            img.onload = () => resolve();
-            img.onerror = () => reject(new Error('Failed to load scrambled image for un-shuffling.'));
-            img.src = imgUrl;
-          });
-          URL.revokeObjectURL(imgUrl);
-
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(img, 0, 0);
-            const scrambledImageData = ctx.getImageData(0, 0, width, height);
-
-            const totalPixels = width * height;
-            const seed = await deriveShuffleSeed(credential, `${width}x${height}`);
-            const P = generatePermutationMap(totalPixels, seed);
-
-            const scrambled32 = new Uint32Array(scrambledImageData.data.buffer);
-            const restoredData = new Uint8ClampedArray(scrambledImageData.data.length);
-            const restored32 = new Uint32Array(restoredData.buffer);
-
-            for (let i = 0; i < totalPixels; i++) {
-              restored32[i] = scrambled32[P[i]];
-            }
-
-            const restoredImageData = new ImageData(restoredData, width, height);
-            ctx.putImageData(restoredImageData, 0, 0);
-
-            const restoredBlob = await new Promise<Blob>((resolve, reject) => {
-              canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Canvas toBlob failed.'))), metadata.mimeType);
-            });
-
-            const objectUrl = URL.createObjectURL(restoredBlob);
-            return {
-              blob: restoredBlob,
-              originalName: metadata.originalName,
-              mimeType: metadata.mimeType,
-              size: restoredBlob.size,
-              objectUrl,
-            };
-          }
-        }
+    // If Pixel Shuffle was applied inside the .evc container, unwrap & unscramble
+    if (metadata.method === 'pixel-shuffle' && metadata.pixelShuffle?.enabled) {
+      const scrambledBlob = new Blob([decryptedArrayBuffer], { type: metadata.mimeType || 'image/png' });
+      const pngCheck = inspectPixelShufflePNG(decryptedArrayBuffer);
+      if (pngCheck.valid) {
+        return decryptPixelShufflePNG(scrambledBlob, decryptedArrayBuffer, password);
       }
     }
 
@@ -740,7 +605,7 @@ export async function decryptEVC(
   } catch (err: unknown) {
     console.error("Decryption failed:", err);
     throw new Error(
-      "Unable to Decrypt — The secret key / private key is incorrect or the encrypted file has been corrupted."
+      "Unable to Decrypt — The secret key is incorrect or the encrypted file has been corrupted."
     );
   }
 }
